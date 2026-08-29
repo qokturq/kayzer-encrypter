@@ -55,7 +55,6 @@ Kayzer Encrypter, yerel cihazınızdaki hassas verileri yetkisiz erişimlere kar
 |---|---|
 | Şifreleme algoritması | AES-256 (GCM modu) |
 | Anahtar türetimi | Argon2id (time_cost=3, memory_cost=128MB, parallelism=4) |
-| Dosya formatı | Özel `GOKT` header (magic bytes + salt + nonce + orijinal uzantı) |
 | Arayüz | PyQt5 |
 | Eşzamanlılık | QThread (arayüz bloklanmaz) |
 
