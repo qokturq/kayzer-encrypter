@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+
+venv/
+env/
+.venv/
+
+
+.vscode/
+.idea/
+
+
+.DS_Store
+Thumbs.db
+
+
+*.enc
+*_decrypted.*
+*.kztmp
