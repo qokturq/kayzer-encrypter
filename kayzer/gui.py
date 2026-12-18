@@ -9,7 +9,7 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtSvg import QSvgWidget
 
 from . import APP_NAME, DEVELOPER_CREDIT, __version__
-from .crypto import (KayzerError, OperationCancelled, decrypt_file, encrypt_file,
+from .crypto import (DEFAULT_KDF, KayzerError, OperationCancelled, decrypt_file, encrypt_file,
                      read_header, suggest_decrypted_name)
 from .icons import get_icon, app_icon
 from .password import check_password_strength, password_score
@@ -142,8 +142,9 @@ class CryptoWorker(QThread):
     status = pyqtSignal(str)
     done = pyqtSignal(bool, str)  # QThread.finished ile karışmaması için "done"
 
-    def __init__(self, action, file_path, save_path, password, delete_original):
+    def __init__(self, action, file_path, save_path, password, delete_original, kdf=DEFAULT_KDF):
         super().__init__()
+        self.kdf = kdf
         self.action = action
         self.file_path = Path(file_path)
         self.save_path = Path(save_path)
@@ -158,11 +159,12 @@ class CryptoWorker(QThread):
             self.progress.emit(percent)
 
     def run(self):
+        extra = {'kdf': self.kdf} if self.action == 'encrypt' else {}
         func = encrypt_file if self.action == 'encrypt' else decrypt_file
         try:
             result = func(
                 self.file_path, self.save_path, self.password,
-                delete_original=self.delete_original,
+                delete_original=self.delete_original, **extra,
                 progress=self._on_progress,
                 status=self.status.emit,
                 should_cancel=self.isInterruptionRequested,
