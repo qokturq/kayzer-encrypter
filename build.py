@@ -10,7 +10,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
+def _utf8_console() -> None:
+    """Windows konsolu (cp1252) Türkçe karakterlerde UnicodeEncodeError vermesin."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> int:
+    _utf8_console()
     subprocess.run([sys.executable, "-m", "PyInstaller", "kayzer_encrypter.spec",
                     "--noconfirm", "--clean"], cwd=ROOT, check=True)
     exe = ROOT / "dist" / ("KayzerEncrypter.exe" if sys.platform == "win32" else "KayzerEncrypter")
