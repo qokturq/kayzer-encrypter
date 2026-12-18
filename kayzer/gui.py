@@ -1,21 +1,18 @@
 import sys
-import struct
-import re
 import ctypes  # Windows başlık çubuğu rengi için
 from pathlib import Path
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QPushButton, QLabel,
                              QFileDialog, QMessageBox, QDialog, QLineEdit, QProgressBar,
-                             QCheckBox, QHBoxLayout, QFrame, QGraphicsDropShadowEffect, QLayout)
+                             QCheckBox, QHBoxLayout, QFrame, QGraphicsDropShadowEffect)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QByteArray
 from PyQt5.QtGui import QColor
 from PyQt5.QtSvg import QSvgWidget
 
-from Crypto.Cipher import AES
-from Crypto.Random import get_random_bytes
-import argon2
-
 from . import APP_NAME, DEVELOPER_CREDIT, __version__
+from .crypto import (KayzerError, OperationCancelled, decrypt_file, encrypt_file,
+                     read_header, suggest_decrypted_name)
 from .icons import get_icon, app_icon
+from .password import check_password_strength, password_score
 
 # SVG klasör ikonu (tema mavisiyle uyumlu, outline stil)
 FOLDER_ICON_SVG = """
@@ -125,174 +122,68 @@ GLOBAL_STYLES = """
 """
 
 
-def generate_key(password, salt):
-    """Argon2id KDF kullanarak paroladan 32 byte'lık (AES-256) güçlü anahtar üretir."""
-    return argon2.low_level.hash_secret_raw(
-        secret=password.encode('utf-8'),
-        salt=salt,
-        time_cost=3,
-        memory_cost=131072,  # 128 MB RAM kullanımı
-        parallelism=4,
-        hash_len=32,
-        type=argon2.low_level.Type.ID
-    )
-
-
-def read_gokt_header(filepath):
-    """GOKT header'ını okur ve (salt, nonce, ext_str, header_size) döndürür."""
+def apply_dark_titlebar(widget):
+    """Windows 10/11'de başlık çubuğunu koyu yapar; diğer platformlarda hiçbir şey yapmaz."""
+    if sys.platform != "win32":
+        return
     try:
-        with open(filepath, 'rb') as f:
-            magic = f.read(4)
-            if magic != b'GOKT':
-                return None
-            salt = f.read(16)
-            nonce = f.read(12)
-            ext_len_data = f.read(2)
-            if not ext_len_data:
-                return None
-            ext_len = struct.unpack('<H', ext_len_data)[0]
-            ext = f.read(ext_len).decode('utf-8')
-            header_size = 4 + 16 + 12 + 2 + ext_len
-            return salt, nonce, ext, header_size
+        hwnd = int(widget.winId())
+        caption_color = ctypes.c_int(0x00333333)  # 0x00bbggrr formatında koyu gri
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
+        dark_mode = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
     except Exception:
-        return None
+        pass  # Eski Windows sürümleri bu özniteliği desteklemez; kozmetik, yok sayılır
 
 
 class CryptoWorker(QThread):
+    """Şifreleme/çözme işini arka planda çalıştırır; asıl mantık kayzer.crypto'dadır."""
     progress = pyqtSignal(int)
     status = pyqtSignal(str)
-    finished = pyqtSignal(bool, str)
+    done = pyqtSignal(bool, str)  # QThread.finished ile karışmaması için "done"
 
     def __init__(self, action, file_path, save_path, password, delete_original):
         super().__init__()
         self.action = action
-        self.file_path = file_path
-        self.save_path = save_path
+        self.file_path = Path(file_path)
+        self.save_path = Path(save_path)
         self.password = password
         self.delete_original = delete_original
-        self.chunk_size = 64 * 1024  # 64 KB okuma/yazma blokları (RAM dostu)
+        self._last_percent = -1
+
+    def _on_progress(self, processed, total):
+        percent = 100 if total <= 0 else min(100, int(processed * 100 / total))
+        if percent != self._last_percent:  # sinyal sayısını sınırla
+            self._last_percent = percent
+            self.progress.emit(percent)
 
     def run(self):
+        func = encrypt_file if self.action == 'encrypt' else decrypt_file
         try:
-            file_size = Path(self.file_path).stat().st_size
-
-            if self.action == 'encrypt':
-                self.status.emit("Güvenlik anahtarı türetiliyor (Argon2id)...")
-                salt = get_random_bytes(16)
-                key = generate_key(self.password, salt)
-
-                self.status.emit("Dosya şifreleniyor...")
-                nonce = get_random_bytes(12)  # GCM için standart 96-bit nonce
-                cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-
-                ext = Path(self.file_path).suffix.encode('utf-8')
-
-                tmp_out = Path(str(self.save_path) + ".kztmp")
-                with open(self.file_path, 'rb') as f_in, open(tmp_out, 'wb') as f_out:
-                    f_out.write(b'GOKT')
-                    f_out.write(salt)
-                    f_out.write(cipher.nonce)
-                    f_out.write(struct.pack('<H', len(ext)))
-                    f_out.write(ext)
-
-                    processed = 0
-                    while True:
-                        if self.isInterruptionRequested():
-                            raise InterruptedError("İşlem kullanıcı tarafından iptal edildi.")
-
-                        chunk = f_in.read(self.chunk_size)
-                        if not chunk:
-                            break
-                        encrypted_chunk = cipher.encrypt(chunk)
-                        f_out.write(encrypted_chunk)
-
-                        processed += len(chunk)
-                        if file_size > 0:
-                            self.progress.emit(int((processed / file_size) * 100))
-
-                    tag = cipher.digest()
-                    f_out.write(tag)
-
-                tmp_out.replace(self.save_path)
-
-                if self.delete_original:
-                    self.status.emit("Orijinal dosya siliniyor...")
-                    Path(self.file_path).unlink()
-
-                self.finished.emit(True, f'Şifreleme tamamlandı!\nKaydedildi: {Path(self.save_path).name}')
-
-            elif self.action == 'decrypt':
-                header = read_gokt_header(self.file_path)
-                if not header:
-                    self.finished.emit(False, "Geçersiz veya desteklenmeyen şifreli dosya formatı!")
-                    return
-
-                salt, nonce, ext, header_size = header
-                ciphertext_size = file_size - header_size - 16  # -16 is for MAC tag
-
-                if ciphertext_size < 0:
-                    self.finished.emit(False, "Dosya bozuk veya eksik!")
-                    return
-
-                self.status.emit("Güvenlik anahtarı türetiliyor (Argon2id)...")
-                key = generate_key(self.password, salt)
-
-                self.status.emit("Dosya çözülüyor...")
-                cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-
-                # Doğrulama tamamlanana kadar geçici dosyaya yaz; MAC doğrulanmadan
-                # asıl hedef dosya asla oluşturulmaz/açığa çıkmaz.
-                tmp_out = Path(str(self.save_path) + ".kztmp")
-                with open(self.file_path, 'rb') as f_in:
-                    f_in.seek(header_size)  # Header'ı atla
-
-                    with open(tmp_out, 'wb') as f_out:
-                        processed = 0
-                        while processed < ciphertext_size:
-                            if self.isInterruptionRequested():
-                                raise InterruptedError("İşlem kullanıcı tarafından iptal edildi.")
-
-                            to_read = min(self.chunk_size, ciphertext_size - processed)
-                            chunk = f_in.read(to_read)
-                            decrypted_chunk = cipher.decrypt(chunk)
-                            f_out.write(decrypted_chunk)
-
-                            processed += len(chunk)
-                            if ciphertext_size > 0:
-                                self.progress.emit(int((processed / ciphertext_size) * 100))
-
-                        tag = f_in.read(16)
-
-                    self.status.emit("Bütünlük doğrulanıyor (MAC)...")
-                    try:
-                        cipher.verify(tag)
-                    except ValueError:
-                        tmp_out.unlink()
-                        self.finished.emit(False, "MAC doğrulaması başarısız! (Şifre yanlış veya dosya bütünlüğü bozulmuş)")
-                        return
-
-                # Doğrulama başarılı: yalnızca şimdi asıl dosyaya atomik olarak taşı
-                tmp_out.replace(self.save_path)
-
-                if self.delete_original:
-                    self.status.emit("Orijinal dosya siliniyor...")
-                    Path(self.file_path).unlink()
-
-                self.finished.emit(True, f'Çözme tamamlandı!\nKaydedildi: {Path(self.save_path).name}')
-
-        except InterruptedError as e:
-            for p in (Path(self.save_path), Path(str(self.save_path) + ".kztmp")):
-                try:
-                    p.unlink()  # Yarım kalan çöp dosyayı sil
-                except OSError:
-                    pass
-            self.finished.emit(False, str(e))
+            result = func(
+                self.file_path, self.save_path, self.password,
+                delete_original=self.delete_original,
+                progress=self._on_progress,
+                status=self.status.emit,
+                should_cancel=self.isInterruptionRequested,
+            )
+            verb = 'Şifreleme' if self.action == 'encrypt' else 'Çözme'
+            message = f'{verb} tamamlandı!\nKaydedildi: {result.output.name}'
+            if result.warning:
+                message += f'\n\nUyarı: {result.warning}'
+            self.done.emit(True, message)
+        except OperationCancelled as e:
+            self.done.emit(False, str(e))
+        except KayzerError as e:
+            self.done.emit(False, str(e))
         except PermissionError:
-            self.finished.emit(False, "Erişim reddedildi! Dosya başka bir programda açık olabilir veya yazma/okuma izniniz yok.")
+            self.done.emit(False, "Erişim reddedildi! Dosya başka bir programda açık olabilir veya yazma/okuma izniniz yok.")
+        except MemoryError:
+            self.done.emit(False, "Yeterli bellek yok.")
         except OSError as e:
-            self.finished.emit(False, f"Disk veya dosya sistemi hatası: {str(e)}")
-        except Exception as e:
-            self.finished.emit(False, f'Beklenmeyen kritik hata: {str(e)}')
+            self.done.emit(False, f"Disk veya dosya sistemi hatası: {e}")
+        except Exception as e:  # son çare: arayüz donmasın
+            self.done.emit(False, f'Beklenmeyen kritik hata: {e}')
 
 
 class PasswordDialog(QDialog):
@@ -302,17 +193,7 @@ class PasswordDialog(QDialog):
         self.setWindowTitle(title)
         self.setFixedSize(380, 300 if mode == 'encrypt' else 210)
 
-        # --- EKLENDİ: Dialog Title Bar'ını Koyu Gri Yapma (Windows) ---
-        if sys.platform == "win32":
-            try:
-                hwnd = int(self.winId())
-                caption_color = ctypes.c_int(0x00333333) # 0x00bbggrr formatında Koyu Gri
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
-                dark_mode = ctypes.c_int(1)
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
-            except Exception:
-                pass
-        # --------------------------------------------------------------
+        apply_dark_titlebar(self)
 
         layout = QVBoxLayout()
         layout.setContentsMargins(20, 20, 20, 20)
@@ -360,36 +241,12 @@ class PasswordDialog(QDialog):
         layout.addLayout(button_layout)
         self.setLayout(layout)
 
-    def check_password_strength(self, password):
-        """Katı şifre kuralları: Min 12 char, Büyük, Küçük, Rakam, Sembol"""
-        if len(password) < 12:
-            return False, "En az 12 karakter olmalı"
-        if not re.search(r"[A-Z]", password):
-            return False, "Büyük harf içermeli"
-        if not re.search(r"[a-z]", password):
-            return False, "Küçük harf içermeli"
-        if not re.search(r"\d", password):
-            return False, "Rakam içermeli"
-        if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", password):
-            return False, "Sembol içermeli"
-        return True, "Güçlü"
-
     def update_password_strength(self):
         if self.mode != 'encrypt':
             return
 
         password = self.password_input.text()
-        score = 0
-        if len(password) >= 12:
-            score += 20
-        if re.search(r"[A-Z]", password):
-            score += 20
-        if re.search(r"[a-z]", password):
-            score += 20
-        if re.search(r"\d", password):
-            score += 20
-        if re.search(r"[!@#$%^&*(),.?\":{}|<>]", password):
-            score += 20
+        score = password_score(password)
 
         self.strength_bar.setValue(score)
 
@@ -416,7 +273,7 @@ class PasswordDialog(QDialog):
                 QMessageBox.warning(self, "Hata", "Şifreler eşleşmiyor!")
                 return
 
-            is_strong, msg = self.check_password_strength(self.password_input.text())
+            is_strong, msg = check_password_strength(self.password_input.text())
             if not is_strong:
                 QMessageBox.warning(self, "Zayıf Şifre", f"Şifre politikası ihlali:\n- {msg}")
                 return
@@ -435,17 +292,7 @@ class EncryptDecryptApp(QWidget):
         self.setWindowTitle(f'{APP_NAME} v{__version__}')
         self.setAcceptDrops(True)
 
-        # --- EKLENDİ: Ana Pencere Title Bar'ını Koyu Gri Yapma (Windows) ---
-        if sys.platform == "win32":
-            try:
-                hwnd = int(self.winId())
-                caption_color = ctypes.c_int(0x00333333) # 0x00bbggrr formatında Koyu Gri
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
-                dark_mode = ctypes.c_int(1)
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
-            except Exception:
-                pass
-        # -------------------------------------------------------------------
+        apply_dark_titlebar(self)
 
         outer_layout = QVBoxLayout()
         outer_layout.setContentsMargins(28, 26, 28, 22)
@@ -639,7 +486,24 @@ class EncryptDecryptApp(QWidget):
             return reply == QMessageBox.Yes
         return True  # Silme seçili değilse direkt devam et
 
+    def _busy(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def closeEvent(self, event):
+        if self._busy():
+            reply = QMessageBox.question(
+                self, 'İşlem Sürüyor', 'Bir işlem devam ediyor. İptal edip kapatmak istiyor musunuz?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.worker.requestInterruption()
+            self.worker.wait(15000)  # geçici dosya temizliği tamamlansın
+        event.accept()
+
     def encrypt_file(self):
+        if self._busy():
+            return
         if not self.selected_file:
             self.show_message('Uyarı', 'Lütfen bir dosya seçin!', "warning")
             return
@@ -668,18 +532,29 @@ class EncryptDecryptApp(QWidget):
             self.worker = CryptoWorker('encrypt', self.selected_file, Path(save_path), key_text, del_orig)
             self.worker.progress.connect(self.update_progress)
             self.worker.status.connect(self.update_status)
-            self.worker.finished.connect(self.on_process_finished)
+            self.worker.done.connect(self.on_process_finished)
             self.worker.start()
 
     def _get_original_extension_from_header(self, filepath):
-        header = read_gokt_header(filepath)
-        if header:
-            return header[2]  # ext_str index 2'de
-        return ""
+        try:
+            return read_header(filepath).ext
+        except (KayzerError, OSError):
+            return ""
 
     def decrypt_file(self):
+        if self._busy():
+            return
         if not self.selected_file:
             self.show_message('Uyarı', 'Lütfen bir dosya seçin!', "warning")
+            return
+
+        try:
+            read_header(self.selected_file)
+        except KayzerError as e:
+            self.show_message('Hata', str(e), "error")
+            return
+        except OSError as e:
+            self.show_message('Hata', f"Dosya okunamadı: {e}", "error")
             return
 
         dialog = PasswordDialog('Şifre Gir', 'Çözme Anahtarı Girin:', mode='decrypt', parent=self)
@@ -689,10 +564,7 @@ class EncryptDecryptApp(QWidget):
                 return
 
             orig_ext = self._get_original_extension_from_header(self.selected_file)
-            base = self.selected_file.with_suffix('') if self.selected_file.suffix.lower() == '.enc' else self.selected_file
-            if orig_ext and base.suffix == orig_ext:
-                base = base.with_suffix('')
-            default_save = str(base) + "_decrypted" + orig_ext
+            default_save = str(self.selected_file.with_name(suggest_decrypted_name(self.selected_file, orig_ext)))
 
             save_path, _ = QFileDialog.getSaveFileName(self, 'Çözülmüş Dosyayı Kaydet', default_save, 'All Files (*)')
             if not save_path:
@@ -711,7 +583,7 @@ class EncryptDecryptApp(QWidget):
             self.worker = CryptoWorker('decrypt', self.selected_file, Path(save_path), key_text, del_orig)
             self.worker.progress.connect(self.update_progress)
             self.worker.status.connect(self.update_status)
-            self.worker.finished.connect(self.on_process_finished)
+            self.worker.done.connect(self.on_process_finished)
             self.worker.start()
 
     def on_process_finished(self, success, message):
