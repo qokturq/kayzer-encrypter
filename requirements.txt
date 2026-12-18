@@ -1,3 +1,4 @@
-PyQt5>=5.15.0
-pycryptodome>=3.19.0
-argon2-cffi>=23.1.0
+# Çalışma zamanı bağımlılıkları (uyumlu sürüm aralıkları)
+PyQt5>=5.15.9,<5.16
+pycryptodome>=3.19,<4
+argon2-cffi>=23.1,<26
