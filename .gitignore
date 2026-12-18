@@ -23,3 +23,8 @@ Thumbs.db
 *.enc
 *_decrypted.*
 *.kztmp
+
+# Test / araçlar
+.pytest_cache/
+.coverage
+htmlcov/
