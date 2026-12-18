@@ -111,7 +111,7 @@ def derive_key(password: str, salt: bytes, kdf: KdfParams, *, normalize: bool = 
             type=argon2.low_level.Type.ID,
         )
     except MemoryError as exc:
-        raise KayzerError("Anahtar türetmek için yeterli bellek yok (Argon2id, bellek tabanlı bir KDF'dir).") from exc
+        raise KayzerError("Anahtar üretmek için yeterli bellek yok. Argon2id yaklaşık 128 MB bellek kullanır; diğer programları kapatıp yeniden deneyin.") from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -147,7 +147,7 @@ def sanitize_extension(ext: str) -> str:
 def _read_exact(f, n: int, what: str) -> bytes:
     data = f.read(n)
     if len(data) != n:
-        raise CorruptedFileError(f"Dosya eksik veya kesilmiş ({what} okunamadı).")
+        raise CorruptedFileError(f"Dosya eksik veya yarım kalmış ({what} okunamadı).")
     return data
 
 
@@ -155,9 +155,9 @@ def _decode_ext(raw_ext: bytes) -> str:
     try:
         ext = raw_ext.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise CorruptedFileError("Dosya başlığı bozuk (uzantı alanı geçersiz).") from exc
+        raise CorruptedFileError("Dosya başlığı bozuk: dosya uzantısı alanı geçersiz.") from exc
     if ext and not sanitize_extension(ext):
-        raise CorruptedFileError("Dosya başlığı bozuk (uzantı alanı geçersiz).")
+        raise CorruptedFileError("Dosya başlığı bozuk: dosya uzantısı alanı geçersiz.")
     return ext
 
 
@@ -167,14 +167,14 @@ def read_header(path) -> Header:
     with open(path, "rb") as f:
         magic = f.read(4)
         if magic not in (MAGIC_V1, MAGIC_V2):
-            raise UnsupportedFormatError("Geçersiz veya desteklenmeyen şifreli dosya formatı!")
+            raise UnsupportedFormatError("Bu dosya geçerli bir Kayzer şifreli dosyası değil veya desteklenmeyen bir sürümle oluşturulmuş.")
         f.seek(0)
 
         if magic == MAGIC_V1:
             fixed = _read_exact(f, _V1_FIXED.size, "başlık")
             _, salt, nonce, ext_len = _V1_FIXED.unpack(fixed)
             if ext_len > MAX_EXT_BYTES:
-                raise CorruptedFileError("Dosya başlığı bozuk (uzantı alanı çok uzun).")
+                raise CorruptedFileError("Dosya başlığı bozuk: dosya uzantısı alanı çok uzun.")
             raw_ext = _read_exact(f, ext_len, "uzantı")
             return Header(1, salt, nonce, _decode_ext(raw_ext), _V1_FIXED.size + ext_len,
                           fixed + raw_ext, LEGACY_KDF, LEGACY_READ_SIZE)
@@ -182,13 +182,13 @@ def read_header(path) -> Header:
         fixed = _read_exact(f, _V2_FIXED.size, "başlık")
         _, version, time_cost, memory_kib, parallelism, chunk_size, salt, prefix, ext_len = _V2_FIXED.unpack(fixed)
         if version != FORMAT_VERSION:
-            raise UnsupportedFormatError(f"Desteklenmeyen format sürümü: {version}")
+            raise UnsupportedFormatError(f"Bu dosyanın biçim sürümü ({version}) desteklenmiyor. Uygulamayı güncelleyin.")
         if not (1 <= time_cost <= MAX_TIME_COST
                 and 1 <= parallelism <= MAX_PARALLELISM
                 and 8 * parallelism <= memory_kib <= MAX_MEMORY_KIB
                 and MIN_CHUNK_SIZE <= chunk_size <= MAX_CHUNK_SIZE
                 and ext_len <= MAX_EXT_BYTES):
-            raise CorruptedFileError("Dosya başlığı bozuk (geçersiz parametreler).")
+            raise CorruptedFileError("Dosya başlığı bozuk: geçersiz şifreleme ayarları.")
         raw_ext = _read_exact(f, ext_len, "uzantı")
         return Header(2, salt, prefix, _decode_ext(raw_ext), _V2_FIXED.size + ext_len,
                       fixed + raw_ext, KdfParams(time_cost, memory_kib, parallelism), chunk_size)
@@ -249,15 +249,31 @@ class OperationResult:
 
 def _check_paths(src: Path, dst: Path) -> None:
     if not src.is_file():
-        raise KayzerError("Kaynak bir dosya değil veya bulunamadı.")
+        raise KayzerError("Seçilen kaynak bir dosya değil veya bulunamadı.")
     try:
         same = src.resolve() == dst.resolve() or (dst.exists() and os.path.samefile(src, dst))
     except OSError:
         same = False
     if same:
-        raise SamePathError("Hedef dosya ile kaynak dosya aynı olamaz! Lütfen farklı bir isim girin.")
+        raise SamePathError("Kayıt dosyası kaynak dosyayla aynı olamaz! Lütfen farklı bir ad girin.")
     if not dst.parent.is_dir():
-        raise KayzerError("Hedef klasör bulunamadı.")
+        raise KayzerError("Kayıt klasörü bulunamadı.")
+
+
+def _os_reason(exc: OSError) -> str:
+    """İşletim sistemi hatasını Türkçe, anlaşılır bir cümleye çevirir."""
+    import errno
+    reasons = {
+        errno.ENOSPC: "Diskte yeterli boş alan yok.",
+        errno.EACCES: "Erişim izni yok.",
+        errno.EPERM: "Bu işlem için izin yok.",
+        errno.ENOENT: "Dosya veya klasör bulunamadı.",
+        errno.EROFS: "Konum salt okunur.",
+        errno.ENAMETOOLONG: "Dosya yolu veya adı çok uzun.",
+        errno.EISDIR: "Bu bir dosya değil, klasör.",
+        errno.EBUSY: "Dosya şu anda başka bir program tarafından kullanılıyor.",
+    }
+    return reasons.get(exc.errno, exc.strerror or str(exc))
 
 
 def _delete_original(src: Path, status: Optional[StatusCb]) -> Optional[str]:
@@ -266,7 +282,7 @@ def _delete_original(src: Path, status: Optional[StatusCb]) -> Optional[str]:
     try:
         src.unlink()
     except OSError as exc:
-        return f"İşlem başarılı, ancak orijinal dosya silinemedi: {exc}"
+        return f"İşlem başarılı, ancak orijinal dosya silinemedi: {_os_reason(exc)}"
     return None
 
 
@@ -339,7 +355,7 @@ def decrypt_file(src, dst, password: str, *, delete_original: bool = False,
     file_size = src.stat().st_size
     body_size = file_size - header.size
     if body_size < TAG_SIZE:
-        raise CorruptedFileError("Dosya bozuk veya eksik!")
+        raise CorruptedFileError("Dosya bozuk veya eksik.")
 
     _check_cancel(should_cancel)
     if status:
@@ -372,7 +388,7 @@ def _decrypt_v2(f_in, f_out, header: Header, key: bytes, body_size: int,
         final = remaining <= full
         size = remaining if final else full
         if size < TAG_SIZE:
-            raise CorruptedFileError("Dosya bozuk veya eksik!")
+            raise CorruptedFileError("Dosya bozuk veya eksik.")
         block = _read_exact(f_in, size, "veri bloğu")
         cipher = AES.new(key, AES.MODE_GCM, nonce=_chunk_nonce(header.nonce, counter, final))
         cipher.update(header.raw)
@@ -381,8 +397,8 @@ def _decrypt_v2(f_in, f_out, header: Header, key: bytes, body_size: int,
         except ValueError:
             if counter == 0:
                 raise WrongPasswordError(
-                    "Doğrulama başarısız! Şifre yanlış veya dosya başlığı bozulmuş.") from None
-            raise CorruptedFileError("Dosya bütünlüğü bozulmuş veya kurcalanmış (MAC doğrulaması başarısız).") from None
+                    "Doğrulama başarısız! Parola yanlış veya dosya başlığı bozulmuş.") from None
+            raise CorruptedFileError("Dosya bozulmuş veya değiştirilmiş: bütünlük doğrulaması başarısız oldu.") from None
         f_out.write(plain)
         remaining -= size
         done += len(plain)
@@ -401,19 +417,19 @@ def _decrypt_v1(f_in, f_out, header: Header, key: bytes, body_size: int,
         _check_cancel(should_cancel)
         chunk = f_in.read(min(LEGACY_READ_SIZE, ciphertext_size - processed))
         if not chunk:
-            raise CorruptedFileError("Dosya eksik veya kesilmiş.")
+            raise CorruptedFileError("Dosya eksik veya yarım kalmış.")
         f_out.write(cipher.decrypt(chunk))
         processed += len(chunk)
         if progress:
             progress(processed, ciphertext_size)
     tag = _read_exact(f_in, TAG_SIZE, "doğrulama etiketi")
     if status:
-        status("Bütünlük doğrulanıyor (MAC)...")
+        status("Dosya bütünlüğü doğrulanıyor...")
     try:
         cipher.verify(tag)
     except ValueError:
         raise WrongPasswordError(
-            "MAC doğrulaması başarısız! (Şifre yanlış veya dosya bütünlüğü bozulmuş)") from None
+            "Doğrulama başarısız! Parola yanlış veya dosya bozulmuş.") from None
 
 
 def suggest_decrypted_name(enc_path, ext: str) -> str:

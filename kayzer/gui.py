@@ -9,9 +9,10 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtSvg import QSvgWidget
 
 from . import APP_NAME, DEVELOPER_CREDIT, __version__
-from .crypto import (DEFAULT_KDF, KayzerError, OperationCancelled, decrypt_file, encrypt_file,
+from .crypto import (DEFAULT_KDF, KayzerError, _os_reason, OperationCancelled, decrypt_file, encrypt_file,
                      read_header, suggest_decrypted_name)
 from .icons import get_icon, app_icon
+from .paths import resource_path
 from .password import check_password_strength, password_score
 
 # SVG klasör ikonu (tema mavisiyle uyumlu, outline stil)
@@ -136,6 +137,38 @@ def apply_dark_titlebar(widget):
         pass  # Eski Windows sürümleri bu özniteliği desteklemez; kozmetik, yok sayılır
 
 
+def show_box(parent, title, text, kind="info"):
+    """Düğmesi Türkçe ("Tamam") olan bilgi/uyarı/hata penceresi."""
+    icons = {"info": QMessageBox.Information, "warning": QMessageBox.Warning, "error": QMessageBox.Critical}
+    box = QMessageBox(icons.get(kind, QMessageBox.Information), title, text, QMessageBox.NoButton, parent)
+    box.addButton("Tamam", QMessageBox.AcceptRole)
+    box.exec_()
+
+
+def ask_yes_no(parent, title, text):
+    """Evet/Hayır sorusu; varsayılan seçim "Hayır"dır."""
+    box = QMessageBox(QMessageBox.Question, title, text, QMessageBox.NoButton, parent)
+    yes = box.addButton("Evet", QMessageBox.YesRole)
+    no = box.addButton("Hayır", QMessageBox.NoRole)
+    box.setDefaultButton(no)
+    box.exec_()
+    return box.clickedButton() is yes
+
+
+def install_turkish_qt_strings(app):
+    """Qt'nin kendi iletişim kutusu metinlerini (ör. ortak diyaloglar) Türkçeleştirir."""
+    from PyQt5.QtCore import QLibraryInfo, QLocale, QTranslator
+    translator = QTranslator(app)
+    folders = [QLibraryInfo.location(QLibraryInfo.TranslationsPath),
+               str(resource_path("PyQt5", "Qt5", "translations"))]
+    for folder in folders:
+        if translator.load(QLocale("tr_TR"), "qtbase", "_", folder):
+            app.installTranslator(translator)
+            app._tr_translator = translator  # silinmesin
+            return True
+    return False
+
+
 class CryptoWorker(QThread):
     """Şifreleme/çözme işini arka planda çalıştırır; asıl mantık kayzer.crypto'dadır."""
     progress = pyqtSignal(int)
@@ -179,13 +212,13 @@ class CryptoWorker(QThread):
         except KayzerError as e:
             self.done.emit(False, str(e))
         except PermissionError:
-            self.done.emit(False, "Erişim reddedildi! Dosya başka bir programda açık olabilir veya yazma/okuma izniniz yok.")
+            self.done.emit(False, "Erişim reddedildi! Dosya başka bir programda açık olabilir veya okuma/yazma izniniz yok.")
         except MemoryError:
-            self.done.emit(False, "Yeterli bellek yok.")
+            self.done.emit(False, "Yeterli bellek yok. Diğer programları kapatıp yeniden deneyin.")
         except OSError as e:
-            self.done.emit(False, f"Disk veya dosya sistemi hatası: {e}")
+            self.done.emit(False, f"Disk veya dosya sistemi hatası: {_os_reason(e)}")
         except Exception as e:  # son çare: arayüz donmasın
-            self.done.emit(False, f'Beklenmeyen kritik hata: {e}')
+            self.done.emit(False, f'Beklenmeyen bir hata oluştu: {e}')
 
 
 class PasswordDialog(QDialog):
@@ -206,17 +239,17 @@ class PasswordDialog(QDialog):
 
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.Password)
-        self.password_input.setPlaceholderText("Şifre")
+        self.password_input.setPlaceholderText("Parola")
         self.password_input.textChanged.connect(self.update_password_strength)
         layout.addWidget(self.password_input)
 
         if self.mode == 'encrypt':
             self.confirm_input = QLineEdit()
             self.confirm_input.setEchoMode(QLineEdit.Password)
-            self.confirm_input.setPlaceholderText("Şifreyi tekrar girin")
+            self.confirm_input.setPlaceholderText("Parolayı tekrar girin")
             layout.addWidget(self.confirm_input)
 
-            self.info_label = QLabel("Kurallar: Min 12 karakter, Büyük, Küçük, Rakam, Sembol")
+            self.info_label = QLabel("Kurallar: en az 12 karakter; büyük harf, küçük harf, rakam ve sembol")
             self.info_label.setStyleSheet("font-size: 11px; color: #6C88A8;")
             layout.addWidget(self.info_label)
 
@@ -267,17 +300,17 @@ class PasswordDialog(QDialog):
     def accept(self):
         if self.mode == 'decrypt':
             if not self.password_input.text():
-                QMessageBox.warning(self, "Hata", "Lütfen şifreyi girin!")
+                show_box(self, "Hata", "Lütfen parolayı girin!", "warning")
                 return
 
         if self.mode == 'encrypt':
             if self.password_input.text() != self.confirm_input.text():
-                QMessageBox.warning(self, "Hata", "Şifreler eşleşmiyor!")
+                show_box(self, "Hata", "Parolalar eşleşmiyor!", "warning")
                 return
 
             is_strong, msg = check_password_strength(self.password_input.text())
             if not is_strong:
-                QMessageBox.warning(self, "Zayıf Şifre", f"Şifre politikası ihlali:\n- {msg}")
+                show_box(self, "Zayıf Parola", f"Parola kuralları karşılanmıyor:\n- {msg}", "warning")
                 return
 
         super().accept()
@@ -465,27 +498,14 @@ class EncryptDecryptApp(QWidget):
             self.worker.requestInterruption()
 
     def show_message(self, title, message, icon_type):
-        msg = QMessageBox(self)
-        msg.setWindowTitle(title)
-        msg.setText(message)
-
-        if icon_type == "success":
-            msg.setIcon(QMessageBox.Information)
-        elif icon_type == "error":
-            msg.setIcon(QMessageBox.Critical)
-        elif icon_type == "warning":
-            msg.setIcon(QMessageBox.Warning)
-
-        msg.exec_()
+        kind = {"success": "info", "error": "error", "warning": "warning"}.get(icon_type, "info")
+        show_box(self, title, message, kind)
 
     def _confirm_delete_original(self):
         if self.delete_checkbox.isChecked():
-            reply = QMessageBox.question(
+            return ask_yes_no(
                 self, 'Kalıcı Silme Onayı',
-                f"Orijinal dosya ({self.selected_file.name}) işlem bittikten sonra KALICI OLARAK silinecek.\nEmin misiniz?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-            )
-            return reply == QMessageBox.Yes
+                f"Orijinal dosya ({self.selected_file.name}) işlem bittikten sonra KALICI OLARAK silinecek.\nEmin misiniz?")
         return True  # Silme seçili değilse direkt devam et
 
     def _busy(self):
@@ -493,10 +513,8 @@ class EncryptDecryptApp(QWidget):
 
     def closeEvent(self, event):
         if self._busy():
-            reply = QMessageBox.question(
-                self, 'İşlem Sürüyor', 'Bir işlem devam ediyor. İptal edip kapatmak istiyor musunuz?',
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if reply != QMessageBox.Yes:
+            if not ask_yes_no(self, 'İşlem Sürüyor',
+                              'Bir işlem devam ediyor. İptal edip kapatmak istiyor musunuz?'):
                 event.ignore()
                 return
             self.worker.requestInterruption()
@@ -510,19 +528,19 @@ class EncryptDecryptApp(QWidget):
             self.show_message('Uyarı', 'Lütfen bir dosya seçin!', "warning")
             return
 
-        dialog = PasswordDialog('Şifre Belirle', 'Güvenli Şifreleme Anahtarı Yaratın:', mode='encrypt', parent=self)
+        dialog = PasswordDialog('Parola Belirle', 'Güçlü bir parola belirleyin:', mode='encrypt', parent=self)
         if dialog.exec_():
             key_text = dialog.get_password()
             if not key_text:
                 return
 
             default_save = str(self.selected_file) + ".enc"
-            save_path, _ = QFileDialog.getSaveFileName(self, 'Şifrelenmiş Dosyayı Kaydet', default_save, 'Encrypted Files (*.enc);;All Files (*)')
+            save_path, _ = QFileDialog.getSaveFileName(self, 'Şifrelenmiş Dosyayı Kaydet', default_save, 'Şifreli Dosyalar (*.enc);;Tüm Dosyalar (*)')
             if not save_path:
                 return
 
             if Path(save_path).resolve() == self.selected_file.resolve():
-                self.show_message('Hata', 'Hedef dosya ile kaynak dosya aynı olamaz! Lütfen farklı bir isim girin.', "error")
+                self.show_message('Hata', 'Kayıt dosyası kaynak dosyayla aynı olamaz! Lütfen farklı bir ad girin.', "error")
                 return
 
             if not self._confirm_delete_original():
@@ -559,7 +577,7 @@ class EncryptDecryptApp(QWidget):
             self.show_message('Hata', f"Dosya okunamadı: {e}", "error")
             return
 
-        dialog = PasswordDialog('Şifre Gir', 'Çözme Anahtarı Girin:', mode='decrypt', parent=self)
+        dialog = PasswordDialog('Parola Gir', 'Dosyanın parolasını girin:', mode='decrypt', parent=self)
         if dialog.exec_():
             key_text = dialog.get_password()
             if not key_text:
@@ -568,12 +586,12 @@ class EncryptDecryptApp(QWidget):
             orig_ext = self._get_original_extension_from_header(self.selected_file)
             default_save = str(self.selected_file.with_name(suggest_decrypted_name(self.selected_file, orig_ext)))
 
-            save_path, _ = QFileDialog.getSaveFileName(self, 'Çözülmüş Dosyayı Kaydet', default_save, 'All Files (*)')
+            save_path, _ = QFileDialog.getSaveFileName(self, 'Çözülmüş Dosyayı Kaydet', default_save, 'Tüm Dosyalar (*)')
             if not save_path:
                 return
 
             if Path(save_path).resolve() == self.selected_file.resolve():
-                self.show_message('Hata', 'Hedef dosya ile kaynak dosya aynı olamaz! Lütfen farklı bir isim girin.', "error")
+                self.show_message('Hata', 'Kayıt dosyası kaynak dosyayla aynı olamaz! Lütfen farklı bir ad girin.', "error")
                 return
 
             if not self._confirm_delete_original():
@@ -604,6 +622,7 @@ def main():
     app.setStyle("Fusion")
     app.setStyleSheet(GLOBAL_STYLES)
     app.setWindowIcon(app_icon())
+    install_turkish_qt_strings(app)
 
     ex = EncryptDecryptApp()
     ex.show()

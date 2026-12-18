@@ -80,3 +80,32 @@ def test_worker_roundtrip_and_errors(qapp, tmp_path):
     assert not ok and "yanlış" in msg and not (tmp_path / "c.txt").exists()
     ok, msg = _run("encrypt", src, src, "Parola-123456!", kdf)
     assert not ok and "aynı" in msg
+
+
+def test_qt_translator_loads_turkish(qapp):
+    from kayzer.gui import install_turkish_qt_strings
+    assert install_turkish_qt_strings(qapp) is True
+
+
+def test_dialog_buttons_are_turkish(qapp, monkeypatch):
+    from PyQt5.QtWidgets import QMessageBox
+    from kayzer import gui
+    seen = []
+    monkeypatch.setattr(QMessageBox, "exec_", lambda self: seen.append([b.text() for b in self.buttons()]) or 0)
+    gui.show_box(None, "Hata", "x", "error")
+    gui.ask_yes_no(None, "Soru", "x")
+    assert seen == [["Tamam"], ["Evet", "Hayır"]]
+
+
+def test_no_english_ui_strings_left():
+    """Kullanıcıya görünen metinlerde (string sabitleri) bilinen İngilizce kalıplar kalmamalı."""
+    import ast
+    from pathlib import Path
+    src = Path(__file__).resolve().parent.parent / "kayzer"
+    literals = []
+    for name in ("gui.py", "crypto.py"):
+        for node in ast.walk(ast.parse((src / name).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                literals.append(node.value)
+    for phrase in ("All Files", "Encrypted Files", "Select File", "Warning", "Password", "Cancel", "Yes", "No ", "Error"):
+        assert not [t for t in literals if phrase in t and "kayzer" not in t.lower()], phrase
